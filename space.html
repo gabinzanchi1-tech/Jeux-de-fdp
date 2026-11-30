@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Space Blaster</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#04040d;touch-action:none;-webkit-user-select:none;user-select:none}
+canvas{display:block;width:100vw;height:100dvh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let W, H, dpr;
+function resize() {
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize(); addEventListener("resize", resize);
+
+/* ---------- État ---------- */
+let etat = "menu", score = 0, niveau = 1, best = 0, t = 0, tFin = 0;
+try { best = +localStorage.getItem("best2d") || 0; } catch (e) {}
+let P = null, balles = [], ens = [], ebal = [], bons = [], parts = [], rings = [], boss = null;
+let spawnT = 30, tx = W / 2, ty = H * 0.8, shake = 0, msg = "", msgT = 0, flash = 0;
+
+const stars = Array.from({ length: 90 }, () => {
+  const l = Math.random();
+  return { x: Math.random() * W, y: Math.random() * H, v: 0.4 + l * 3, s: 0.6 + l * 1.8, a: 0.25 + l * 0.7 };
+});
+
+/* ---------- Sons ---------- */
+let ac;
+function son(f, d = 0.1, type = "square", vol = 0.06) {
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.value = f; g.gain.value = vol;
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + d);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + d);
+  } catch (e) {}
+}
+
+/* ---------- Contrôles ---------- */
+function pt(e) { tx = e.clientX; ty = e.clientY - 70; }
+cv.addEventListener("pointerdown", e => {
+  pt(e);
+  if (etat === "menu" || (etat === "fin" && Date.now() - tFin > 700)) reset();
+});
+cv.addEventListener("pointermove", pt);
+
+/* ---------- Formes des vaisseaux ---------- */
+function poly(pts, s) {
+  const p = new Path2D();
+  pts.forEach((q, i) => i ? p.lineTo(q[0] * s, q[1] * s) : p.moveTo(q[0] * s, q[1] * s));
+  p.closePath();
+  return p;
+}
+const F_PLAYER = [[0,-28],[6,-10],[26,12],[28,22],[11,16],[6,24],[-6,24],[-11,16],[-28,22],[-26,12],[-6,-10]];
+const F_DRONE = [[0,22],[8,6],[24,-8],[20,-16],[8,-8],[0,-14],[-8,-8],[-20,-16],[-24,-8],[-8,6]];
+const F_GUN = [[0,24],[12,12],[26,14],[28,-6],[14,-18],[0,-12],[-14,-18],[-28,-6],[-26,14],[-12,12]];
+const F_BOSS = [[0,34],[16,22],[40,26],[48,4],[34,-14],[18,-26],[0,-18],[-18,-26],[-34,-14],[-48,4],[-40,26],[-16,22]];
+const PATHS = {
+  player: poly(F_PLAYER, 1),
+  drone: poly(F_DRONE, 1),
+  gun: poly(F_GUN, 1),
+  boss: poly(F_BOSS, 1)
+};
+
+/* ---------- Début de partie ---------- */
+function reset() {
+  score = 0; niveau = 1; balles = []; ens = []; ebal = []; bons = []; parts = []; rings = [];
+  boss = null; spawnT = 30; t = 0; flash = 0;
+  P = { x: W / 2, y: H * 0.8, vie: 3, cd: 0, arme: 1, inv: 0, bou: 0, tilt: 0 };
+  tx = P.x; ty = P.y;
+  etat = "jeu";
+  son(500, 0.2, "triangle");
+}
+
+/* ---------- Ennemis ---------- */
+function spawnEnnemi() {
+  const r = Math.random(), x0 = 40 + Math.random() * (W - 80);
+  let e;
+  if (niveau >= 3 && r < 0.2) e = { type: "gun", hp: 6, r: 28, pts: 30, vy: 1.1, tir: true, sc: 1.1 };
+  else if (niveau >= 2 && r < 0.5) e = { type: "drone", hp: 2, r: 22, pts: 20, vy: 1.8, zz: true, sc: 0.95 };
+  else {
+    const R = 16 + Math.random() * 12, pts = [];
+    for (let i = 0; i < 10; i++) {
+      const a = i / 10 * 6.283, rr = R * (0.78 + Math.random() * 0.4);
+      pts.push([Math.cos(a) * rr, Math.sin(a) * rr]);
+    }
+    e = { type: "rock", hp: R > 24 ? 2 : 1, r: R, pts: pts, path: poly(pts, 1), pts_: 10, vy: 2 + niveau * 0.2,
+          rot: 0, vr: (Math.random() - 0.5) * 0.08, cr: [[-R * 0.3, -R * 0.2, R * 0.2], [R * 0.25, R * 0.25, R * 0.15]] };
+    e.pts = 10;
+  }
+  e.x = x0; e.x0 = x0; e.y = -40; e.sh = 60 + Math.random() * 60; e.fl = 0;
+  ens.push(e);
+}
+
+function spawnBoss() {
+  const hp = 40 + niveau * 8;
+  boss = { type: "boss", hp: hp, max: hp, r: 50, sc: 1.05, pts: 300, boss: true, x: W / 2, y: -70, sh: 60, fl: 0 };
+  ens.push(boss);
+  msg = "ALERTE BOSS"; msgT = 120;
+  son(100, 0.6, "sawtooth", 0.1);
+}
+
+/* ---------- Effets ---------- */
+function boom(x, y, c, n = 12, ring = true) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, v = 1 + Math.random() * 4.5;
+    parts.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, l: 25 + Math.random() * 25, m: 50, c: c, s: 1.5 + Math.random() * 2.5 });
+  }
+  if (ring) rings.push({ x: x, y: y, r: 4, max: 20 + n * 1.6, l: 18, m: 18, c: c });
+}
+
+function touche() {
+  if (P.bou > 0 || P.inv > 0) return;
+  P.vie--; P.inv = 90; P.arme = Math.max(1, P.arme - 1); shake = 14; flash = 8;
+  boom(P.x, P.y, "#ff4d6d", 22);
+  son(90, 0.4, "sawtooth", 0.1);
+  try { navigator.vibrate && navigator.vibrate(150); } catch (e) {}
+  if (P.vie <= 0) finir();
+}
+
+function finir() {
+  etat = "fin"; tFin = Date.now();
+  boom(P.x, P.y, "#ffd166", 50);
+  boom(P.x, P.y, "#ff6b35", 30, false);
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem("best2d", best); } catch (e) {}
+  }
+}
+
+function drop(x, y) {
+  const r = Math.random();
+  bons.push({ x: x, y: y, k: r < 0.45 ? "arme" : r < 0.75 ? "vie" : "bou", ph: Math.random() * 6 });
+}
+
+/* ---------- Mise à jour ---------- */
+function update(dt) {
+  t += dt;
+  stars.forEach(s => { s.y += s.v * dt; if (s.y > H) { s.y = -2; s.x = Math.random() * W; } });
+  parts.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98; p.l -= dt; });
+  parts = parts.filter(p => p.l > 0);
+  rings.forEach(r => { r.l -= dt; r.r += (r.max - r.r) * 0.15 * dt; });
+  rings = rings.filter(r => r.l > 0);
+  if (shake > 0) shake -= dt;
+  if (flash > 0) flash -= dt;
+  if (msgT > 0) msgT -= dt;
+  if (etat !== "jeu") return;
+
+  // Joueur
+  const k = Math.min(1, 0.25 * dt);
+  const ox = P.x;
+  P.x += (tx - P.x) * k; P.y += (ty - P.y) * k;
+  P.x = Math.max(24, Math.min(W - 24, P.x));
+  P.y = Math.max(50, Math.min(H - 30, P.y));
+  P.tilt += (Math.max(-1, Math.min(1, (P.x - ox) * 0.25)) - P.tilt) * 0.2;
+  if (P.inv > 0) P.inv -= dt;
+  if (P.bou > 0) P.bou -= dt;
+
+  // Tir automatique
+  P.cd -= dt;
+  if (P.cd <= 0) {
+    P.cd = 9;
+    if (P.arme === 1) balles.push({ x: P.x, y: P.y - 26, vx: 0 });
+    else if (P.arme === 2) { balles.push({ x: P.x - 9, y: P.y - 18, vx: 0 }); balles.push({ x: P.x + 9, y: P.y - 18, vx: 0 }); }
+    else { balles.push({ x: P.x, y: P.y - 26, vx: 0 }); balles.push({ x: P.x - 14, y: P.y - 12, vx: -2.2 }); balles.push({ x: P.x + 14, y: P.y - 12, vx: 2.2 }); }
+    son(820, 0.04, "square", 0.03);
+  }
+  balles.forEach(b => { b.x += b.vx * dt; b.y -= 12 * dt; });
+  balles = balles.filter(b => b.y > -30 && !b.dead);
+
+  // Niveaux
+  const n = 1 + Math.floor(score / 300);
+  if (n > niveau) {
+    niveau = n; msg = "NIVEAU " + niveau; msgT = 90;
+    son(600, 0.15, "triangle");
+    if (niveau % 5 === 0 && !boss) spawnBoss();
+  }
+
+  // Apparition
+  spawnT -= dt;
+  if (spawnT <= 0 && !boss) { spawnEnnemi(); spawnT = Math.max(16, 60 - niveau * 4); }
+
+  // Ennemis
+  ens.forEach(e => {
+    if (e.fl > 0) e.fl -= dt;
+    if (e.boss) {
+      if (e.y < 120) e.y += dt;
+      e.x = W / 2 + Math.sin(t * 0.02) * (W / 2 - 70);
+      e.sh -= dt;
+      if (e.sh <= 0 && e.y >= 120) {
+        e.sh = 50;
+        const a = Math.atan2(P.y - e.y, P.x - e.x);
+        [-0.3, 0, 0.3].forEach(d => ebal.push({ x: e.x, y: e.y + 30, vx: Math.cos(a + d) * 4, vy: Math.sin(a + d) * 4 }));
+      }
+    } else {
+      e.y += e.vy * dt;
+      if (e.type === "rock") e.rot += e.vr * dt;
+      if (e.zz) e.x = e.x0 + Math.sin(t * 0.06 + e.x0) * 60;
+      if (e.tir) {
+        e.sh -= dt;
+        if (e.sh <= 0) {
+          e.sh = 90;
+          ebal.push({ x: e.x - 16, y: e.y + 22, vx: 0, vy: 4 });
+          ebal.push({ x: e.x + 16, y: e.y + 22, vx: 0, vy: 4 });
+        }
+      }
+    }
+    balles.forEach(b => {
+      if (!b.dead && Math.hypot(b.x - e.x, b.y - e.y) < e.r + 4) {
+        b.dead = true; e.hp--; e.fl = 4; boom(b.x, b.y, "#9fe8ff", 3, false);
+      }
+    });
+    if (e.hp <= 0) {
+      score += e.pts;
+      boom(e.x, e.y, "#ffb347", e.boss ? 70 : 14);
+      if (e.boss) boom(e.x, e.y, "#ffffff", 30, true);
+      son(150, 0.18, "sawtooth", 0.08);
+      if (e.boss) { boss = null; drop(e.x - 20, e.y); drop(e.x + 20, e.y); shake = 24; }
+      else if (Math.random() < 0.12) drop(e.x, e.y);
+    } else if (Math.hypot(P.x - e.x, P.y - e.y) < e.r + 12) {
+      touche();
+      if (!e.boss) e.hp = 0;
+    }
+  });
+  ens = ens.filter(e => e.hp > 0 && e.y < H + 50);
+
+  // Balles ennemies
+  ebal.forEach(b => {
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    if (Math.hypot(P.x - b.x, P.y - b.y) < 13) { b.dead = true; touche(); }
+  });
+  ebal = ebal.filter(b => !b.dead && b.y < H + 20 && b.y > -20 && b.x > -20 && b.x < W + 20);
+
+  // Bonus
+  bons.forEach(b => {
+    b.y += 1.8 * dt; b.ph += 0.1 * dt;
+    if (Math.hypot(P.x - b.x, P.y - b.y) < 30) {
+      b.dead = true; son(900, 0.2, "triangle");
+      boom(b.x, b.y, "#ffffff", 8);
+      if (b.k === "arme") P.arme = Math.min(3, P.arme + 1);
+      else if (b.k === "vie") P.vie = Math.min(5, P.vie + 1);
+      else P.bou = 400;
+    }
+  });
+  bons = bons.filter(b => !b.dead && b.y < H + 30);
+}
+
+/* ---------- Dessin : fond ---------- */
+function dessinFond() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a0a2a"); g.addColorStop(1, "#04040d");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // nébuleuses
+  const n1 = ctx.createRadialGradient(W * 0.2, H * 0.3, 0, W * 0.2, H * 0.3, W * 0.8);
+  n1.addColorStop(0, "rgba(90,40,160,0.25)"); n1.addColorStop(1, "rgba(90,40,160,0)");
+  ctx.fillStyle = n1; ctx.fillRect(0, 0, W, H);
+  const n2 = ctx.createRadialGradient(W * 0.85, H * 0.7, 0, W * 0.85, H * 0.7, W * 0.7);
+  n2.addColorSt
